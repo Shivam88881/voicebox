@@ -172,55 +172,56 @@ class ChatterboxTTSBackend:
         seed: Optional[int] = None,
         instruct: Optional[str] = None,
     ) -> Tuple[np.ndarray, int]:
-        """
-        Generate audio using Chatterbox Multilingual TTS.
-
-        Args:
-            text: Text to synthesize
-            voice_prompt: Dict with ref_audio path
-            language: BCP-47 language code
-            seed: Random seed for reproducibility
-            instruct: Unused (protocol compatibility)
-
-        Returns:
-            Tuple of (audio_array, sample_rate)
-        """
+        # ... (keep the existing load_model and path checks)
         await self.load_model()
-
         ref_audio = voice_prompt.get("ref_audio")
         if ref_audio and not Path(ref_audio).exists():
             logger.warning(f"Reference audio not found: {ref_audio}")
             ref_audio = None
 
-        # Merge language-specific defaults with global defaults
         lang_defaults = self._LANG_DEFAULTS.get(language, self._GLOBAL_DEFAULTS)
 
         def _generate_sync():
             import torch
+            import gc # Needed to force memory release
 
             if seed is not None:
                 manual_seed(seed, self._device)
 
             logger.info(f"[Chatterbox] Generating: lang={language}")
 
-            wav = self.model.generate(
-                text,
-                language_id=language,
-                audio_prompt_path=ref_audio,
-                exaggeration=lang_defaults["exaggeration"],
-                cfg_weight=lang_defaults["cfg_weight"],
-                temperature=lang_defaults["temperature"],
-                repetition_penalty=lang_defaults["repetition_penalty"],
-            )
+            # 1. WRAP IN NO_GRAD: This stops PyTorch from building a memory-heavy 
+            # computational graph for gradients (which you don't need for inference).
+            with torch.no_grad():
+                try:
+                    wav = self.model.generate(
+                        text,
+                        language_id=language,
+                        audio_prompt_path=ref_audio,
+                        exaggeration=lang_defaults["exaggeration"],
+                        cfg_weight=lang_defaults["cfg_weight"],
+                        temperature=lang_defaults["temperature"],
+                        repetition_penalty=lang_defaults["repetition_penalty"],
+                    )
 
-            # Convert tensor -> numpy
-            if isinstance(wav, torch.Tensor):
-                audio = wav.squeeze().cpu().numpy().astype(np.float32)
-            else:
-                audio = np.asarray(wav, dtype=np.float32)
+                    # 2. SEVER THE TENSOR: Using .detach() and .cpu() ensures the 
+                    # data is moved to system RAM and has no links left to GPU memory.
+                    if isinstance(wav, torch.Tensor):
+                        audio = wav.detach().squeeze().cpu().numpy().astype(np.float32)
+                    else:
+                        audio = np.asarray(wav, dtype=np.float32)
 
-            sample_rate = getattr(self.model, "sr", None) or getattr(self.model, "sample_rate", 24000)
+                    sample_rate = getattr(self.model, "sr", None) or getattr(self.model, "sample_rate", 24000)
+                    
+                    return audio, sample_rate
 
-            return audio, sample_rate
+                finally:
+                    # 3. MANUAL CLEANUP: Explicitly delete the local variable and 
+                    # trigger the garbage collector to flush the VRAM allocator.
+                    if 'wav' in locals():
+                        del wav
+                    gc.collect()
+                    # Optional: Uncomment below if using CUDA to empty the cache immediately
+                    # torch.cuda.empty_cache() 
 
         return await asyncio.to_thread(_generate_sync)
